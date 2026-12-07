@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>FM-1 Pocket Lab</title>
+<meta name="theme-color" content="#17181a">
+<meta name="description" content="Prueba firmwares del M-VAVE FM-1 en la tablet: emulador táctil multitouch con ruedas horizontales y controladores MIDI.">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+<!-- ============ Lanzador ============ -->
+<main id="launcher">
+  <header class="lhead">
+    <h1>FM-1 <span>Pocket Lab</span></h1>
+    <nav class="tabs" role="tablist">
+      <button class="tab on" data-tab="popular">🔥 Populares</button>
+      <button class="tab" data-tab="favs">★ Favoritos</button>
+      <button class="tab" data-tab="all">Todos</button>
+      <button class="tab" data-tab="original">↩ Original</button>
+    </nav>
+    <input id="search" type="search" placeholder="Buscar…" autocomplete="off">
+    <button id="refresh" class="ghost" title="Actualizar la lista (máx. una vez al día)">⟳</button>
+  </header>
+  <p id="catStatus" class="hint"></p>
+  <section id="cards" class="cards"></section>
+  <footer class="credits">
+    Lista de firmwares: <a href="https://thefirmwarehub.com" target="_blank" rel="noopener">The Firmware Hub – https://thefirmwarehub.com</a> (CC-BY-4.0).
+    Textos e imágenes de cada firmware: de sus autores (enlace en cada tarjeta).
+    Emulador: <a href="https://github.com/joakimeriksson/fm1-emu" target="_blank" rel="noopener">fm1-emu</a> de Joakim Eriksson (MIT).
+    No afiliado a M-VAVE.
+  </footer>
+</main>
+
+<!-- ============ Emulador ============ -->
+<section id="player" hidden>
+  <div class="bar">
+    <button id="back" class="ghost">◀ Firmwares</button>
+    <span id="fwName" class="fwname"></span>
+    <button id="favBtn" class="ghost star" title="Favorito">☆</button>
+    <button id="origBtn" class="ghost" title="Arrancar el firmware original">↩ Original</button>
+    <span class="grow"></span>
+    <span id="load" class="pill" title="Carga del emulador">–</span>
+    <select id="mhz" title="Reloj emulado"></select>
+    <span id="midiStatus" class="pill" title="">🔌</span>
+    <button id="learnBtn" class="ghost" title="Aprender: toca un control y mueve el knob o pulsa el pad">🎓</button>
+    <button id="settingsBtn" class="ghost" title="Ajustes">⚙</button>
+    <button id="fsBtn" class="ghost" title="Pantalla completa">⛶</button>
+  </div>
+  <div id="stageWrap">
+    <div id="stage">
+      <canvas id="lcd" width="240" height="240"></canvas>
+      <div id="controls"></div>
+      <div id="keys"></div>
+    </div>
+  </div>
+  <div id="overlay" class="overlay"><div class="msg">Cargando…</div></div>
+</section>
+
+<div id="learnBar" class="learnbar" hidden></div>
+<div id="toast" class="toast" hidden></div>
+
+<dialog id="settings">
+  <form method="dialog" class="sheet">
+    <h2>Ajustes</h2>
+    <h3>Aparatos MIDI</h3>
+    <div id="devs"></div>
+    <p class="hint">Automático: LPD/MPD o canal 10 → pads (botones del FM-1); el resto → teclas (al MIDI IN del FM-1).</p>
+    <h3>Ruedas de este firmware</h3>
+    <div id="wheelModes"></div>
+    <p class="hint"><b>Con tope</b>: al llevar el knob físico a un extremo, el parámetro se calibra (va a su límite y queda alineado).
+      <b>Sin fin</b> (menús, presets): en el extremo sigue girando despacio mientras lo mantienes. También se cambia tocando el nombre de la rueda.</p>
+    <label class="row">Sensibilidad táctil (px por paso)
+      <input id="stepIn" type="range" min="6" max="30" step="1"><output id="stepOut"></output></label>
+    <h3>Último mensaje MIDI</h3>
+    <p id="midiMon" class="mono">—</p>
+    <div class="row">
+      <button type="button" id="forgetMidi" class="ghost">Olvidar knobs y pads aprendidos</button>
+      <button type="button" id="byoBtn" class="ghost">Cargar archivo .fwsc…</button>
+    </div>
+    <p class="hint credits">Lista de firmwares: <a href="https://thefirmwarehub.com" target="_blank" rel="noopener">The Firmware Hub – https://thefirmwarehub.com</a> ·
+      Emulador <a href="https://github.com/joakimeriksson/fm1-emu" target="_blank" rel="noopener">fm1-emu</a> (MIT)</p>
+    <div class="row end"><button class="primary">Cerrar</button></div>
+  </form>
+</dialog>
+
+<input id="file" type="file" accept=".fwsc,application/octet-stream" hidden>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

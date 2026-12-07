@@ -1,0 +1,664 @@
+// FM-1 Pocket Lab: a launcher for the M-VAVE FM-1's community firmwares and a touch front panel
+// for fm1-emu (the emulator runs in an AudioWorklet: vendor/fm1-emu/worklet.js).
+// The panel keeps the FM-1's layout (fm1-emu's panel coordinates, 1280 x 820); the knobs are
+// horizontal wheel pickers in their places.
+
+import { getCatalog, ORIGINAL_ID, BYO_ID, hubCard } from "./catalog.js";
+import { fetchPackage } from "../vendor/fm1-emu/fwsc.js";
+import { Wheel } from "./wheel.js";
+import { Midi } from "./midi.js";
+
+const $ = (s, el = document) => el.querySelector(s);
+const ls = {
+  get: (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// ------------------------------------------------------------------ panel geometry (fm1-live/src/panel.rs)
+// wheels: label, matrix encoder (null: the MASTER pot), centre x, y, radius of the knob it replaces
+const WHEELS = [
+  { label: "SELECT", enc: 0, x: 250, y: 135, r: 44 },
+  { label: "PRESETS", enc: 6, x: 110, y: 295, r: 44 },
+  { label: "ALGORITHM", enc: 1, x: 250, y: 295, r: 44 },
+  { label: "KNOB1", enc: 2, x: 935, y: 120, r: 36 },
+  { label: "KNOB2", enc: 3, x: 1027, y: 120, r: 36 },
+  { label: "KNOB3", enc: 4, x: 1119, y: 120, r: 36 },
+  { label: "KNOB4", enc: 5, x: 1211, y: 120, r: 36 },
+  { label: "MASTER", enc: null, x: 110, y: 135, r: 44 },
+];
+const DEFAULT_MODES = ["endless", "endless", "stop", "stop", "stop", "stop", "stop", "stop"];
+const BUTTONS = [["OCT-", 0, 62, 398, 112, 44], ["OCT+", 1, 186, 398, 112, 44]];
+[[["FX", 2], ["SCL", 3], ["ENV", 4], ["LFO", 5], ["EDIT", 6], ["GLO", 7]],
+ [["HOME", 8], ["SAVE", 9], ["ARP", 10], ["SEQ", 11], ["PLAY", 12], ["REC", 13]]].forEach((row, r) =>
+  row.forEach(([n, id], i) => BUTTONS.push([n, id, 906 + i * 58, 232 + r * 76, 50, 64])));
+const KEYS = (() => {
+  const v = [], kw = 62, gap = 11, x0 = 61;
+  [0, 2, 4, 6, 7, 9, 11, 12, 14, 16, 18, 19, 21, 23, 24, 26].forEach((n, i) => v.push({ id: 14 + n, x: x0 + i * (kw + gap), y: 680, w: kw, h: 106, black: false }));
+  [[1, 0], [3, 1], [5, 2], [8, 4], [10, 5], [13, 7], [15, 8], [17, 9], [20, 11], [22, 12], [25, 14]].forEach(([n, after]) => {
+    const cx = x0 + (after + 1) * (kw + gap) - gap / 2;
+    v.push({ id: 14 + n, x: cx - kw / 2, y: 574, w: kw, h: 94, black: true });
+  });
+  return v;
+})();
+const CLOCKS = [60, 80, 100, 120, 160, 200, 240];
+const POT_REST = 900;
+
+// ------------------------------------------------------------------ state
+const state = {
+  tab: ls.get("fm1a.tab", "popular"),
+  favs: new Set(ls.get("fm1a.favs", [])),
+  catalog: null,
+  fw: null,                    // firmware running
+  mhz: ls.get("fm1a.mhz", 100),
+  step: ls.get("fm1a.step", 14),
+  pot: ls.get("fm1a.pot", POT_REST),
+  cal: new Array(8).fill(false),
+  learnPick: false,
+};
+
+// ------------------------------------------------------------------ small UI helpers
+let toastTimer = 0;
+function toast(text, ms = 2200) {
+  const t = $("#toast");
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.hidden = true), ms);
+}
+function overlay(html) {
+  const o = $("#overlay");
+  if (!html) { o.hidden = true; return; }
+  $(".msg", o).innerHTML = html;
+  o.hidden = false;
+}
+
+// ================================================================== launcher
+async function loadCatalog(force = false) {
+  const st = $("#catStatus");
+  st.textContent = "Leyendo la lista de firmwares…";
+  try {
+    state.catalog = await getCatalog({ force });
+    const c = state.catalog;
+    const when = new Date(c.read).toLocaleString("es-ES", { dateStyle: "short", timeStyle: "short" });
+    st.textContent = `${c.firmwares.length} firmwares · lista leída ${when}` +
+      (c.updated ? ` · Hub actualizado ${c.updated}` : "") + (c.stale ? ` · sin conexión, copia guardada (${c.error})` : "");
+  } catch (e) {
+    st.textContent = `No se pudo leer la lista (${e.message}). Hace falta internet la primera vez.`;
+    state.catalog = { firmwares: [] };
+  }
+  renderCards();
+}
+
+function byId(id) { return state.catalog?.firmwares.find((f) => f.id === id); }
+
+function renderCards() {
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.tab === state.tab));
+  const q = $("#search").value.trim().toLowerCase();
+  let list = (state.catalog?.firmwares || []).filter((f) => f.id !== BYO_ID);
+  if (q) list = list.filter((f) => `${f.name} ${f.author} ${f.kind} ${f.about}`.toLowerCase().includes(q));
+  const box = $("#cards");
+  box.innerHTML = "";
+  if (state.tab === "original") {
+    const v15 = byId(ORIGINAL_ID);
+    const byo = byId(BYO_ID);
+    if (v15) box.appendChild(card(v15, { big: true, note: "Firmware de fábrica (V15). Con «↩ Original» vuelves a él desde cualquier firmware." }));
+    box.appendChild(card(byo || { id: BYO_ID, name: "M-VAVE V16 (tu copia)", author: "M-VAVE" }, {
+      big: true,
+      note: "La V16 no se puede descargar desde esta app (el servidor de M-VAVE no lo permite). Bájala de <a href='https://www.m-vave.com/download' target='_blank' rel='noopener'>m-vave.com/download</a> (FM-1.fwsc) y ábrela aquí una vez: queda guardada.",
+    }));
+    return;
+  }
+  if (state.tab === "favs") {
+    list = list.filter((f) => state.favs.has(f.id));
+    if (!list.length) box.innerHTML = `<p class="hint">Aún no hay favoritos. Toca ☆ en una tarjeta.</p>`;
+  } else if (state.tab === "popular") {
+    list = list.filter((f) => f.installs7 || f.installs).sort((a, b) => b.installs7 - a.installs7 || b.installs - a.installs).slice(0, q ? 999 : 48);
+  } else {
+    list.sort((a, b) => a.name.localeCompare(b.name, "es"));
+  }
+  for (const f of list) box.appendChild(card(f));
+}
+
+function card(f, { big = false, note = "" } = {}) {
+  const el = document.createElement("div");
+  el.className = "card" + (big ? " big" : "") + (state.fw?.id === f.id ? " cur" : "");
+  el.setAttribute("role", "button");
+  el.tabIndex = 0;
+  const fav = state.favs.has(f.id);
+  const link = f.hub ? hubCard(f) : f.repo;
+  el.innerHTML = `
+    <button class="fav ${fav ? "on" : ""}" title="Favorito">${fav ? "★" : "☆"}</button>
+    <h3>${esc(f.name)} <small class="by">${esc(f.version || "")}</small></h3>
+    <div class="by">${esc(f.author || "")}${f.kind ? " · " + esc(f.kind) : ""}</div>
+    <div class="about">${note || esc(f.about || "")}</div>
+    <div class="meta">
+      ${f.installs7 ? `<span class="tag hot">🔥 ${f.installs7}/sem</span>` : ""}
+      ${f.installs ? `<span class="tag">⬇ ${f.installs}</span>` : ""}
+      ${f.stars ? `<span class="tag">⭐ ${f.stars}</span>` : ""}
+      ${f.tested === false ? `<span class="tag untested" title="Aún no probado en el emulador">sin probar</span>` : ""}
+      ${f.beta ? `<span class="tag beta">beta</span>` : ""}
+      ${f.minMhz ? `<span class="tag">${f.minMhz} MHz</span>` : ""}
+      ${link ? `<a class="info" href="${esc(link)}" target="_blank" rel="noopener">info ↗</a>` : ""}
+    </div>`;
+  $(".fav", el).onclick = (e) => { e.stopPropagation(); toggleFav(f.id); renderCards(); };
+  el.querySelectorAll("a").forEach((a) => a.addEventListener("click", (e) => e.stopPropagation()));
+  el.onclick = () => play(f);
+  el.onkeydown = (e) => { if (e.key === "Enter") play(f); };
+  return el;
+}
+
+function toggleFav(id) {
+  state.favs.has(id) ? state.favs.delete(id) : state.favs.add(id);
+  ls.set("fm1a.favs", [...state.favs]);
+}
+
+// ================================================================== the emulator
+let ac = null, node = null, wasm = null, seq = 0;
+const waiters = new Map();
+
+async function ensureAudio() {
+  if (ac) { await ac.resume(); return; }
+  if (!window.AudioWorkletNode) throw new Error("este navegador no tiene AudioWorklet (hace falta HTTPS y Chrome)");
+  wasm ||= await (await fetch("vendor/fm1-emu/fm1_web.wasm")).arrayBuffer();
+  ac = new AudioContext({ sampleRate: 44100, latencyHint: "interactive" });
+  await ac.audioWorklet.addModule("vendor/fm1-emu/worklet.js");
+  node = new AudioWorkletNode(ac, "fm1", { numberOfInputs: 0, outputChannelCount: [2] });
+  node.connect(ac.destination);
+  node.port.onmessage = onWorklet;
+  await ac.resume();
+}
+const send = (m) => node?.port.postMessage(m);
+
+async function packageOf(f) {
+  if (f.id === BYO_ID || f.byo) {
+    const bytes = await idb.get("byo:" + f.id);
+    if (bytes) return { bytes: new Uint8Array(bytes) };
+    const file = await pickFile();
+    if (!file) return null;
+    const b = new Uint8Array(await file.arrayBuffer());
+    await idb.set("byo:" + f.id, b.buffer);
+    return { bytes: b };
+  }
+  return fetchPackage(f);
+}
+
+async function play(f) {
+  showPlayer(f);
+  overlay(`Cargando <b>${esc(f.name)}</b>…`);
+  try {
+    await ensureAudio();
+    goFullscreen();
+    const got = await packageOf(f);
+    if (!got) { overlay(null); if (state.fw && state.fw !== f) showPlayer(state.fw); else backToLauncher(); return; }
+    const clock = Math.max(state.mhz, f.minMhz || 0);
+    const my = ++seq;
+    const ready = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { waiters.delete(my); reject(new Error("el arranque tardó demasiado")); }, 30000);
+      waiters.set(my, { resolve, reject, timer });
+    });
+    send({ type: "boot", seq: my, wasm: wasm.slice(0), package: got.bytes.slice().buffer, sectors: null, syx: null, script: null, mhz: clock, jit: true });
+    await ready;
+    state.fw = f;
+    ls.set("fm1a.last", f.id);
+    keysUp();
+    send({ type: "pot", value: state.pot });
+    state.cal.fill(false);
+    renderCal();
+    setClockSelect(clock, f.minMhz || 0);
+    renderModes();
+    overlay(null);
+    wakeLock();
+  } catch (e) {
+    overlay(`No arrancó <b>${esc(f.name)}</b>: ${esc(e.message || e)}<br><button class="primary" id="ovBack">Volver</button>`);
+    $("#ovBack").onclick = () => { overlay(null); backToLauncher(); };
+  }
+}
+
+function onWorklet(e) {
+  const m = e.data;
+  if (m.type === "booted") {
+    const w = waiters.get(m.seq);
+    if (w) { clearTimeout(w.timer); waiters.delete(m.seq); w.resolve(m); }
+  } else if (m.type === "error") {
+    const w = waiters.get(m.seq);
+    if (w) { clearTimeout(w.timer); waiters.delete(m.seq); w.reject(new Error(m.message)); }
+    else if (m.fatal) overlay(`El emulador se detuvo: ${esc(m.message)}<br><button class="primary" id="ovRe">Reiniciar</button>`), $("#ovRe").onclick = () => play(state.fw);
+  } else if (m.type === "frame" && m.seq === seq) {
+    if (m.lcd) drawLcd(m.lcd);
+    if (m.leds) drawLeds(m.leds);
+    showLoad(m);
+  }
+}
+
+// RGB565 -> RGBA, one table
+const lcdCtx = $("#lcd").getContext("2d");
+const lcdImg = lcdCtx.createImageData(240, 240);
+const lcd32 = new Uint32Array(lcdImg.data.buffer);
+const rgb = new Uint32Array(65536);
+for (let p = 0; p < 65536; p++) {
+  const r = Math.round((p >> 11) * 255 / 31), g = Math.round(((p >> 5) & 63) * 255 / 63), b = Math.round((p & 31) * 255 / 31);
+  rgb[p] = 0xff000000 | (b << 16) | (g << 8) | r;
+}
+function drawLcd(px) {
+  for (let i = 0; i < 57600; i++) lcd32[i] = rgb[px[i]];
+  lcdCtx.putImageData(lcdImg, 0, 0);
+}
+
+const ledEls = new Map();   // matrix id -> element
+function drawLeds(leds) {
+  for (const [id, el] of ledEls) {
+    const b = Math.min(1, Math.sqrt((leds[id] || 0) * 11));
+    el.style.setProperty("--led", b.toFixed(2));
+  }
+}
+
+let loadAvg = 0, shortSeen = 0;
+function showLoad(m) {
+  // busy: ms the audio thread spent emulating in the last ~1/30 s
+  const pct = m.busy / (1000 / 30) * 100;
+  loadAvg = loadAvg * 0.85 + pct * 0.15;
+  const el = $("#load");
+  el.textContent = m.halted ? "parado" : `${Math.round(loadAvg)}%`;
+  const dropping = m.short > shortSeen && m.playing;
+  shortSeen = m.short;
+  el.classList.toggle("warn", loadAvg > 85 || dropping || !!m.halted);
+  el.classList.toggle("ok", loadAvg <= 85 && !dropping && !m.halted);
+  el.title = `Carga del emulador${dropping ? " · cortes de audio: baja los MHz" : ""}`;
+}
+
+// ================================================================== front panel
+const wheels = [];
+function buildPanel() {
+  const ctl = $("#controls");
+  // trays as on the panel: OCT, buttons, keyboard
+  ctl.insertAdjacentHTML("beforeend", `
+    <div class="tray" style="left:44px;top:384px;width:272px;height:72px"></div>
+    <div class="tray" style="left:892px;top:218px;width:362px;height:164px"></div>
+    <div class="tray" style="left:40px;top:560px;width:1200px;height:240px"></div>`);
+  WHEELS.forEach((w, i) => {
+    const width = w.r === 44 ? 132 : 84;
+    const el = document.createElement("div");
+    el.className = "wheel";
+    Object.assign(el.style, { left: `${w.x - width / 2}px`, top: `${w.y - 30}px`, width: `${width}px` });
+    ctl.appendChild(el);
+    const lab = document.createElement("div");
+    lab.className = "wlabel";
+    Object.assign(lab.style, { left: `${w.x - 80}px`, top: `${w.y + 38}px`, width: "160px" });
+    lab.innerHTML = `<span class="cal"></span><span>${w.label}</span><span class="mode"></span>`;
+    lab.onclick = () => { if (w.enc != null) { setMode(i, modeOf(i) === "stop" ? "endless" : "stop"); } };
+    ctl.appendChild(lab);
+    if (w.enc == null) {
+      const v = document.createElement("div");
+      v.className = "potval";
+      Object.assign(v.style, { left: `${w.x - 40}px`, top: `${w.y - 52}px`, width: "80px" });
+      ctl.appendChild(v);
+      w.valEl = v;
+    }
+    w.el = el; w.lab = lab;
+    w.wheel = new Wheel(el, {
+      step: state.step,
+      onTouch: () => { if (state.cal[i]) { state.cal[i] = false; renderCal(); } },
+      onClicks: (c) => wheelClicks(i, c, false),
+    });
+    el.addEventListener("pointerdown", (e) => learnTap(e, { type: "wheel", i }), { capture: true });
+    wheels.push(w);
+  });
+  showPot();
+
+  for (const [name, id, x, y, w, h] of BUTTONS) {
+    const b = document.createElement("div");
+    b.className = "btn" + (id === 12 ? " play outline" : id === 13 ? " outline" : "");
+    Object.assign(b.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` });
+    b.textContent = name;
+    b.dataset.id = id;
+    const held = new Set();
+    b.addEventListener("pointerdown", (e) => {
+      if (learnTap(e, { type: "button", id })) return;
+      e.preventDefault();
+      try { b.setPointerCapture(e.pointerId); } catch {}
+      if (!held.size) { pressButton(id, true); b.classList.add("down"); }
+      held.add(e.pointerId);
+    });
+    const up = (e) => {
+      if (!held.delete(e.pointerId)) return;
+      if (!held.size) { pressButton(id, false); b.classList.remove("down"); }
+    };
+    b.addEventListener("pointerup", up);
+    b.addEventListener("pointercancel", up);
+    ctl.appendChild(b);
+    ledEls.set(id, b);
+  }
+
+  const kb = $("#keys");
+  // black keys last: on top of the white row's gaps
+  for (const k of [...KEYS.filter((k) => !k.black), ...KEYS.filter((k) => k.black)]) {
+    const el = document.createElement("div");
+    el.className = "key" + (k.black ? " black" : "");
+    Object.assign(el.style, { left: `${k.x}px`, top: `${k.y}px`, width: `${k.w}px`, height: `${k.h}px` });
+    el.dataset.id = k.id;
+    kb.appendChild(el);
+    ledEls.set(k.id, el);
+  }
+  setupKeyboard();
+}
+
+function pressButton(id, down) {
+  send({ type: "key", id, down });
+  if (down && state.cal.some(Boolean)) { state.cal.fill(false); renderCal(); }  // a page may change
+}
+
+// wheel i turned by `clicks` (on screen or from a hardware knob)
+function wheelClicks(i, clicks, fromHw) {
+  const w = WHEELS[i];
+  if (w.enc == null) {
+    setPot(state.pot + clicks * 16);
+  } else {
+    send({ type: "enc", enc: w.enc, clicks });
+  }
+  if (fromHw) w.wheel.spin(Math.max(-12, Math.min(12, clicks)));
+}
+function setPot(v) {
+  state.pot = Math.max(0, Math.min(1023, Math.round(v)));
+  send({ type: "pot", value: state.pot });
+  showPot();
+  clearTimeout(setPot.t);
+  setPot.t = setTimeout(() => ls.set("fm1a.pot", state.pot), 400);
+}
+function showPot() { const w = WHEELS[7]; if (w.valEl) w.valEl.textContent = `${Math.round(state.pot / 10.23)}%`; }
+
+// ---- wheel modes, per firmware
+function modes() { return ls.get("fm1a.modes." + (state.fw?.id || "_"), null) || DEFAULT_MODES.slice(); }
+function modeOf(i) { return WHEELS[i].enc == null ? "stop" : modes()[i] || DEFAULT_MODES[i]; }
+function setMode(i, m) {
+  const all = modes();
+  all[i] = m;
+  ls.set("fm1a.modes." + (state.fw?.id || "_"), all);
+  renderModes();
+  toast(`${WHEELS[i].label}: ${m === "stop" ? "con tope (calibra en extremos)" : "sin fin"}`);
+}
+function renderModes() {
+  WHEELS.forEach((w, i) => { if (w.lab) $(".mode", w.lab).textContent = w.enc == null ? "" : modeOf(i) === "stop" ? "⇤⇥" : "∞"; });
+  const box = $("#wheelModes");
+  box.className = "wm";
+  box.innerHTML = "";
+  WHEELS.forEach((w, i) => {
+    if (w.enc == null) return;
+    const l = document.createElement("label");
+    l.innerHTML = `<span>${w.label}</span><select><option value="stop">Con tope</option><option value="endless">Sin fin</option></select>`;
+    const s = $("select", l);
+    s.value = modeOf(i);
+    s.onchange = () => setMode(i, s.value);
+    box.appendChild(l);
+  });
+}
+function renderCal() { WHEELS.forEach((w, i) => w.lab && $(".cal", w.lab).classList.toggle("on", !!state.cal[i])); }
+
+// ---- multitouch keyboard: every finger its own note; sliding a finger moves to the next key
+const fingers = new Map();       // pointerId -> key id
+const keyCount = new Map();      // key id -> fingers on it
+function keyAt(x, y) {
+  const el = document.elementFromPoint(x, y);
+  return el?.classList?.contains("key") ? Number(el.dataset.id) : null;
+}
+function keyDown(id) {
+  const n = (keyCount.get(id) || 0) + 1;
+  keyCount.set(id, n);
+  if (n === 1) { send({ type: "key", id, down: true }); ledEls.get(id)?.classList.add("down"); }
+}
+function keyUp(id) {
+  const n = (keyCount.get(id) || 0) - 1;
+  if (n > 0) { keyCount.set(id, n); return; }
+  keyCount.delete(id);
+  send({ type: "key", id, down: false });
+  ledEls.get(id)?.classList.remove("down");
+}
+function keysUp() { for (const id of [...keyCount.keys()]) { keyCount.set(id, 1); keyUp(id); } fingers.clear(); }
+function setupKeyboard() {
+  const kb = $("#keys");
+  kb.addEventListener("pointerdown", (e) => {
+    const id = keyAt(e.clientX, e.clientY);
+    if (id == null) return;
+    e.preventDefault();
+    // capture on the keyboard so a finger that slides keeps reporting to it
+    try { kb.setPointerCapture(e.pointerId); } catch {}
+    fingers.set(e.pointerId, id);
+    keyDown(id);
+  });
+  kb.addEventListener("pointermove", (e) => {
+    if (!fingers.has(e.pointerId)) return;
+    const was = fingers.get(e.pointerId), id = keyAt(e.clientX, e.clientY);
+    if (id === was) return;
+    if (was != null) keyUp(was);
+    fingers.set(e.pointerId, id);
+    if (id != null) keyDown(id);
+  });
+  const end = (e) => {
+    if (!fingers.has(e.pointerId)) return;
+    const was = fingers.get(e.pointerId);
+    fingers.delete(e.pointerId);
+    if (was != null) keyUp(was);
+  };
+  kb.addEventListener("pointerup", end);
+  kb.addEventListener("pointercancel", end);
+  kb.addEventListener("lostpointercapture", end);
+  // (no long-press menu or text selection on the panel)
+  $("#stage").addEventListener("contextmenu", (e) => e.preventDefault());
+}
+
+// PC keyboard (for trying it on a computer): two rows as a piano, from F3
+const PC_KEYS = "awsedftgyhujkolp;'";
+const PC_BUTTONS = { z: 0, x: 1, " ": 12, r: 13, h: 8 };
+const pcHeld = new Set();
+window.addEventListener("keydown", (e) => {
+  if ($("#player").hidden || e.repeat || e.target.closest?.("input,select,dialog")) return;
+  const k = e.key.toLowerCase();
+  const n = PC_KEYS.indexOf(k);
+  if (n >= 0 && !pcHeld.has(k)) { pcHeld.add(k); keyDown(14 + n); e.preventDefault(); }
+  else if (k in PC_BUTTONS && !pcHeld.has(k)) { pcHeld.add(k); pressButton(PC_BUTTONS[k], true); e.preventDefault(); }
+});
+window.addEventListener("keyup", (e) => {
+  const k = e.key.toLowerCase();
+  if (!pcHeld.delete(k)) return;
+  const n = PC_KEYS.indexOf(k);
+  if (n >= 0) keyUp(14 + n);
+  else if (k in PC_BUTTONS) pressButton(PC_BUTTONS[k], false);
+});
+
+// ---- fit the panel to the screen
+function fit() {
+  const wrap = $("#stageWrap"), stage = $("#stage");
+  const W = 1280, H = 820, pad = 8;
+  const s = Math.min((wrap.clientWidth - pad * 2) / W, (wrap.clientHeight - pad * 2) / H);
+  stage.style.transform = `scale(${s})`;
+  stage.style.left = `${(wrap.clientWidth - W * s) / 2}px`;
+  stage.style.top = `${(wrap.clientHeight - H * s) / 2}px`;
+}
+addEventListener("resize", fit);
+
+// ================================================================== MIDI
+const midi = new Midi({
+  wheelClicks: (i, c, hw) => wheelClicks(i, c, hw),
+  wheelMode: (i) => modeOf(i),
+  pot: (v) => setPot(v),
+  padAction: (a, down) => {
+    if (a.button == null) return;
+    pressButton(a.button, down);
+    ledEls.get(a.button)?.classList.toggle("down", down);
+  },
+  forward: (bytes) => send({ type: "midi", bytes }),
+  status: (text, ok, title = "") => { const el = $("#midiStatus"); el.textContent = text; el.classList.toggle("ok", ok); el.title = title; renderDevs(); },
+  activity: (text) => {
+    $("#midiMon").textContent = text;
+    const el = $("#midiStatus");
+    el.classList.add("act");
+    clearTimeout(midi.actT);
+    midi.actT = setTimeout(() => el.classList.remove("act"), 120);
+  },
+  calibrated: (i, on) => { state.cal[i] = on; renderCal(); },
+  learnt: (what) => { endLearn(); toast(what === "pad" ? "✅ Pad enlazado" : "✅ Knob enlazado"); },
+});
+
+// learn: 🎓, then touch a wheel or a button on screen, then move the knob / hit the pad
+function startLearn() {
+  state.learnPick = true;
+  learnBar("🎓 Toca la rueda o el botón que quieres controlar");
+}
+function learnTap(e, target) {
+  if (!state.learnPick) return false;
+  e.preventDefault();
+  e.stopPropagation();
+  state.learnPick = false;
+  midi.startLearn(target);
+  document.querySelectorAll(".learn").forEach((x) => x.classList.remove("learn"));
+  (target.type === "wheel" ? WHEELS[target.i].el : ledEls.get(target.id))?.classList.add("learn");
+  learnBar(target.type === "wheel" ? `🎛️ Mueve el knob para ${WHEELS[target.i].label}` : `🟦 Toca el pad para ${BUTTONS.find((b) => b[1] === target.id)[0]}`);
+  return true;
+}
+function learnBar(text) {
+  const bar = $("#learnBar");
+  bar.hidden = false;
+  bar.innerHTML = `<span>${text}</span><button class="ghost">Cancelar</button>`;
+  $("button", bar).onclick = endLearn;
+}
+function endLearn() {
+  state.learnPick = false;
+  midi.cancelLearn();
+  $("#learnBar").hidden = true;
+  document.querySelectorAll(".learn").forEach((x) => x.classList.remove("learn"));
+}
+
+function renderDevs() {
+  const box = $("#devs");
+  const inputs = midi.inputs();
+  if (!inputs.length) { box.innerHTML = `<p class="hint">Ningún aparato. Conéctalo por USB (con hub alimentado si son varios).</p>`; return; }
+  box.innerHTML = "";
+  for (const inp of inputs) {
+    const d = document.createElement("div");
+    d.className = "dev";
+    d.innerHTML = `<span class="name">${esc(inp.name)}</span>
+      <select><option value="auto">Automático</option><option value="keys">Teclas</option><option value="pads">Pads</option><option value="off">Ignorar</option></select>`;
+    const s = $("select", d);
+    s.value = midi.cfg.roles[inp.name] || "auto";
+    s.onchange = () => { midi.cfg.roles[inp.name] = s.value; midi.save(); };
+    box.appendChild(d);
+  }
+}
+
+// ================================================================== views, settings
+function showPlayer(f) {
+  $("#launcher").hidden = true;
+  $("#player").hidden = false;
+  $("#fwName").textContent = f.name;
+  const fav = () => {
+    const on = state.favs.has(f.id);
+    $("#favBtn").textContent = on ? "★" : "☆";
+    $("#favBtn").classList.toggle("on", on);
+  };
+  $("#favBtn").onclick = () => { toggleFav(f.id); fav(); };
+  fav();
+  requestAnimationFrame(fit);
+}
+function backToLauncher() {
+  keysUp();
+  $("#player").hidden = true;
+  $("#launcher").hidden = false;
+  renderCards();
+}
+
+function setClockSelect(clock, floor) {
+  const s = $("#mhz");
+  s.innerHTML = "";
+  for (const c of CLOCKS) {
+    const o = new Option(`${c} MHz`, c);
+    o.disabled = c < floor;
+    s.add(o);
+  }
+  s.value = clock;
+}
+
+function goFullscreen() {
+  if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+    document.documentElement.requestFullscreen({ navigationUI: "hide" }).then(() => screen.orientation?.lock?.("landscape").catch(() => {})).catch(() => {});
+  }
+}
+let lock = null;
+async function wakeLock() {
+  try { if (!lock || lock.released) lock = await navigator.wakeLock?.request("screen"); } catch {}
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("#player").hidden) wakeLock(); });
+
+function pickFile() {
+  return new Promise((resolve) => {
+    const inp = $("#file");
+    inp.value = "";
+    inp.onchange = () => resolve(inp.files[0] || null);
+    addEventListener("focus", () => setTimeout(() => resolve(inp.files[0] || null), 800), { once: true });
+    inp.click();
+  });
+}
+
+// IndexedDB: the user's own packages (M-VAVE's V16, any .fwsc opened)
+const idb = (() => {
+  const open = () => new Promise((res, rej) => {
+    const r = indexedDB.open("fm1a", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("kv");
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+  const tx = async (mode, fn) => {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction("kv", mode);
+      const q = fn(t.objectStore("kv"));
+      t.oncomplete = () => res(q?.result);
+      t.onerror = () => rej(t.error);
+    });
+  };
+  return { get: (k) => tx("readonly", (s) => s.get(k)), set: (k, v) => tx("readwrite", (s) => s.put(v, k)) };
+})();
+
+function wire() {
+  document.querySelectorAll(".tab").forEach((t) => (t.onclick = () => { state.tab = t.dataset.tab; ls.set("fm1a.tab", state.tab); renderCards(); }));
+  $("#search").oninput = () => renderCards();
+  $("#refresh").onclick = () => loadCatalog(true);
+  $("#back").onclick = backToLauncher;
+  $("#origBtn").onclick = () => { const f = byId(ORIGINAL_ID); if (f) play(f); else toast("Lista no cargada todavía"); };
+  $("#fsBtn").onclick = () => (document.fullscreenElement ? document.exitFullscreen() : goFullscreen());
+  $("#learnBtn").onclick = () => (state.learnPick || midi.learn ? endLearn() : startLearn());
+  $("#settingsBtn").onclick = () => { renderDevs(); renderModes(); $("#settings").showModal(); };
+  $("#mhz").onchange = () => {
+    state.mhz = Number($("#mhz").value);
+    ls.set("fm1a.mhz", state.mhz);
+    if (state.fw) play(state.fw);
+  };
+  const stepIn = $("#stepIn");
+  stepIn.value = state.step;
+  $("#stepOut").textContent = state.step;
+  stepIn.oninput = () => {
+    state.step = Number(stepIn.value);
+    $("#stepOut").textContent = state.step;
+    ls.set("fm1a.step", state.step);
+    wheels.forEach((w) => (w.wheel.step = state.step));
+  };
+  $("#forgetMidi").onclick = () => { midi.forget(); toast("Olvidado"); };
+  $("#byoBtn").onclick = async () => {
+    const file = await pickFile();
+    if (!file) return;
+    const b = new Uint8Array(await file.arrayBuffer());
+    const id = "file:" + file.name;
+    await idb.set("byo:" + id, b.buffer);
+    $("#settings").close();
+    play({ id, name: file.name.replace(/\.fwsc$/i, ""), byo: true });
+  };
+  setClockSelect(state.mhz, 0);
+}
+
+// ================================================================== start
+window.fm1lab = { state, midi, send: (m) => send(m) };   // (for debugging from the console)
+buildPanel();
+wire();
+renderModes();
+loadCatalog();
+midi.start();
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
