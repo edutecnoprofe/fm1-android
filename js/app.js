@@ -184,15 +184,16 @@ async function packageOf(f) {
 }
 
 async function play(f) {
+  const my = ++seq;              // a newer play, or going back, makes this one stale
   showPlayer(f);
   overlay(`Cargando <b>${esc(f.name)}</b>…`);
+  goFullscreen();                // (while the tap still counts as a user gesture)
   try {
     await ensureAudio();
-    goFullscreen();
     const got = await packageOf(f);
+    if (my !== seq) return;
     if (!got) { overlay(null); if (state.fw && state.fw !== f) showPlayer(state.fw); else backToLauncher(); return; }
     const clock = Math.max(state.mhz, f.minMhz || 0);
-    const my = ++seq;
     const ready = new Promise((resolve, reject) => {
       const timer = setTimeout(() => { waiters.delete(my); reject(new Error("el arranque tardó demasiado")); }, 30000);
       waiters.set(my, { resolve, reject, timer });
@@ -210,6 +211,7 @@ async function play(f) {
     overlay(null);
     wakeLock();
   } catch (e) {
+    if (my !== seq || e.cancelled) return;   // gone back to the list meanwhile
     overlay(`No arrancó <b>${esc(f.name)}</b>: ${esc(e.message || e)}<br><button class="primary" id="ovBack">Volver</button>`);
     $("#ovBack").onclick = () => { overlay(null); backToLauncher(); };
   }
@@ -559,8 +561,31 @@ function showPlayer(f) {
   fav();
   requestAnimationFrame(fit);
 }
-function backToLauncher() {
+// Stop the firmware: the worklet drops its machine (nothing runs, nothing sounds) and the audio
+// device is suspended until the next firmware starts. A boot under way is cancelled too.
+function stopEmulator() {
   keysUp();
+  endLearn();
+  const stale = seq++;
+  for (const [s, w] of waiters) {
+    clearTimeout(w.timer);
+    waiters.delete(s);
+    w.reject(Object.assign(new Error("cancelado"), { cancelled: true }));
+  }
+  send({ type: "cancel-boot", seq: stale });
+  ac?.suspend().catch(() => {});
+  state.fw = null;
+  lcdCtx.clearRect(0, 0, 240, 240);
+  ledEls.forEach((el) => el.style.setProperty("--led", 0));
+  $("#load").textContent = "–";
+  $("#load").classList.remove("ok", "warn");
+  lock?.release?.().catch(() => {});
+  lock = null;
+}
+
+function backToLauncher() {
+  stopEmulator();
+  overlay(null);
   $("#player").hidden = true;
   $("#launcher").hidden = false;
   renderCards();
@@ -655,7 +680,7 @@ function wire() {
 }
 
 // ================================================================== start
-window.fm1lab = { state, midi, send: (m) => send(m) };   // (for debugging from the console)
+window.fm1lab = { state, midi, send: (m) => send(m), audio: () => ac?.state, seq: () => seq };   // (for debugging from the console)
 buildPanel();
 wire();
 renderModes();
