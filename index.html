@@ -59,6 +59,12 @@
     </div>
   </div>
   <div id="overlay" class="overlay"><div class="msg">Cargando…</div></div>
+  <div id="perfWarn" class="perfwarn" hidden>
+    <span id="perfText"></span>
+    <button id="perfDown" class="primary" hidden></button>
+    <button id="perfBig" class="ghost" hidden>Búfer de audio grande</button>
+    <button id="perfClose" class="ghost" title="Cerrar">✕</button>
+  </div>
 </section>
 
 <div id="learnBar" class="learnbar" hidden></div>
@@ -78,6 +84,11 @@
       <b>Sin fin</b> (menús, presets): en el extremo sigue girando despacio mientras lo mantienes. También se cambia tocando el nombre de la rueda.</p>
     <label class="row">Sensibilidad táctil (px por paso)
       <input id="stepIn" type="range" min="6" max="30" step="1"><output id="stepOut"></output></label>
+    <h3>Rendimiento</h3>
+    <label class="row">Búfer de audio
+      <select id="latSel"><option value="interactive">Pequeño (menos retardo)</option><option value="balanced">Medio</option><option value="playback">Grande (menos cortes)</option></select></label>
+    <p id="perfInfo" class="mono">—</p>
+    <p class="hint">Si la carga pasa del 100 % el aparato no llega: baja los MHz (algunos firmwares cuestan casi igual a cualquier reloj). Con el búfer grande hay menos cortes pero las teclas suenan un poco más tarde.</p>
     <h3>Último mensaje MIDI</h3>
     <p id="midiMon" class="mono">—</p>
     <div class="row">

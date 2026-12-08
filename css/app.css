@@ -130,3 +130,7 @@ dialog::backdrop { background: #0009; }
 .dev .name { flex: 1; }
 .wm { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px; }
 .wm label { display: flex; justify-content: space-between; gap: 6px; align-items: center; background: #1c1d20; border-radius: 8px; padding: 4px 8px; }
+.perfwarn { position: absolute; left: 50%; top: 58px; transform: translateX(-50%); z-index: 6; width: min(760px, 94vw);
+  background: #2a1c12; border: 1px solid #a5552a; color: #ffe3cf; border-radius: 14px; padding: 10px 14px;
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap; line-height: 1.35; }
+.perfwarn span { flex: 1 1 320px; }

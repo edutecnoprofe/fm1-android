@@ -1,6 +1,6 @@
 // Offline: the app and the emulator kept on install; firmware packages kept the first time they
 // play (so a firmware already tried plays without internet); the lists go to the network first.
-const VERSION = "fm1a-v2";
+const VERSION = "fm1a-v3";
 const SHELL = [
   "./", "index.html", "css/app.css", "js/app.js", "js/catalog.js", "js/wheel.js", "js/midi.js",
   "manifest.webmanifest", "icons/icon.svg", "icons/icon-192.png", "icons/icon-512.png",

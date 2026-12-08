@@ -24,7 +24,10 @@ Chrome como una app y funciona en pantalla completa y sin conexión.
 - **Multitouch**:
   - Acordes en el teclado y glissando (deslizar el dedo cambia de nota).
   - Varias ruedas y botones a la vez.
-- **Rendimiento**: el % de la barra es la carga del emulador. Si hay cortes, baja los MHz.
+- **Rendimiento**: el % de la barra es la carga del emulador; por encima del 100 % el aparato no llega
+  (cortes de sonido, teclas y ruedas que responden tarde). Si pasa varios segundos, sale un aviso con
+  **Bajar MHz** y **Búfer de audio grande**. En ⚙ → Rendimiento: tamaño del búfer (en Android empieza
+  en «Medio») y datos de carga, velocidad y JIT.
 
 ## Controladores MIDI (Akai LPK25 / MPK mini / LPD8…)
 

@@ -53,6 +53,8 @@ const state = {
   mhz: ls.get("fm1a.mhz", 100),
   step: ls.get("fm1a.step", 14),
   pot: ls.get("fm1a.pot", POT_REST),
+  // audio buffer: a phone's audio thread needs room (a larger buffer delays the keys a little)
+  latency: ls.get("fm1a.latency", /Android|Mobile/i.test(navigator.userAgent) ? "balanced" : "interactive"),
   cal: new Array(8).fill(false),
   learnPick: false,
 };
@@ -161,7 +163,7 @@ async function ensureAudio() {
   if (ac) { await ac.resume(); return; }
   if (!window.AudioWorkletNode) throw new Error("este navegador no tiene AudioWorklet (hace falta HTTPS y Chrome)");
   wasm ||= await (await fetch("vendor/fm1-emu/fm1_web.wasm")).arrayBuffer();
-  ac = new AudioContext({ sampleRate: 44100, latencyHint: "interactive" });
+  ac = new AudioContext({ sampleRate: 44100, latencyHint: state.latency });
   await ac.audioWorklet.addModule("vendor/fm1-emu/worklet.js");
   node = new AudioWorkletNode(ac, "fm1", { numberOfInputs: 0, outputChannelCount: [2] });
   node.connect(ac.destination);
@@ -206,6 +208,8 @@ async function play(f) {
     send({ type: "pot", value: state.pot });
     state.cal.fill(false);
     renderCal();
+    perf.reset();
+    $("#perfWarn").hidden = true;
     setClockSelect(clock, f.minMhz || 0);
     renderModes();
     overlay(null);
@@ -229,7 +233,7 @@ function onWorklet(e) {
   } else if (m.type === "frame" && m.seq === seq) {
     if (m.lcd) drawLcd(m.lcd);
     if (m.leds) drawLeds(m.leds);
-    showLoad(m);
+    perf.frame(m);
   }
 }
 
@@ -248,25 +252,88 @@ function drawLcd(px) {
 }
 
 const ledEls = new Map();   // matrix id -> element
+const ledShown = new Map();
 function drawLeds(leds) {
+  // (only what changed: every restyle repaints gradients, costly on a phone)
   for (const [id, el] of ledEls) {
-    const b = Math.min(1, Math.sqrt((leds[id] || 0) * 11));
-    el.style.setProperty("--led", b.toFixed(2));
+    const b = Math.round(Math.min(1, Math.sqrt((leds[id] || 0) * 11)) * 10) / 10;
+    if (ledShown.get(id) === b) continue;
+    ledShown.set(id, b);
+    el.style.setProperty("--led", b);
   }
 }
 
-let loadAvg = 0, shortSeen = 0;
-function showLoad(m) {
-  // busy: ms the audio thread spent emulating in the last ~1/30 s
-  const pct = m.busy / (1000 / 30) * 100;
-  loadAvg = loadAvg * 0.85 + pct * 0.15;
+// The emulator's load: of the audio time an interval covered, how much the audio thread spent
+// emulating (over 100%: this device cannot keep up, the sound breaks up and input lags), and the
+// speed: emulated time against real time. Judged each second; 3 bad seconds in a row -> a warning
+// with what may help (a larger audio buffer, a lower clock).
+const perf = {
+  reset() { Object.assign(this, { busy: 0, audioMs: 0, emuMs: 0, short: null, shortNew: 0, t0: performance.now(), bad: 0, warned: false, secs: 0, load: 0, speed: 1, jit: null, starved: 0 }); },
+  frame(m) {
+    const audioMs = (m.quanta || 0) * (m.frames || 128) / 44.1;
+    this.busy += m.busy || 0;
+    this.audioMs += audioMs;
+    this.emuMs += m.emulated || 0;
+    this.starved += m.starved || 0;
+    if (this.short != null && m.short > this.short) this.shortNew += m.short - this.short;
+    this.short = m.short;
+    this.jit = m.jit;
+    const now = performance.now();
+    if (now - this.t0 < 1000) return;
+    const real = now - this.t0;
+    this.load = this.audioMs ? this.busy / this.audioMs : 0;
+    this.speed = this.emuMs / real;
+    this.secs++;
+    const dropping = m.playing && this.shortNew > 2;
+    const over = this.load > 0.95 || this.speed < 0.9;
+    this.bad = this.secs > 3 && (over || dropping) ? this.bad + 1 : 0;
+    showLoad(m, over || dropping);
+    if (this.bad >= 3 && !this.warned) { this.warned = true; perfWarning(over); }
+    Object.assign(this, { busy: 0, audioMs: 0, emuMs: 0, shortNew: 0, starved: 0, t0: now });
+  },
+};
+perf.reset();
+function showLoad(m, trouble) {
   const el = $("#load");
-  el.textContent = m.halted ? "parado" : `${Math.round(loadAvg)}%`;
-  const dropping = m.short > shortSeen && m.playing;
-  shortSeen = m.short;
-  el.classList.toggle("warn", loadAvg > 85 || dropping || !!m.halted);
-  el.classList.toggle("ok", loadAvg <= 85 && !dropping && !m.halted);
-  el.title = `Carga del emulador${dropping ? " · cortes de audio: baja los MHz" : ""}`;
+  el.textContent = m.halted ? "parado" : `${Math.round(perf.load * 100)}%`;
+  el.classList.toggle("warn", trouble || !!m.halted);
+  el.classList.toggle("ok", !trouble && !m.halted);
+  el.title = `Carga del emulador · velocidad ${Math.round(perf.speed * 100)}% del tiempo real`;
+  const j = perf.jit;
+  $("#perfInfo").textContent = `carga ${Math.round(perf.load * 100)}% · velocidad ${Math.round(perf.speed * 100)}% · ` +
+    `${state.mhz} MHz · búfer ${state.latency} · JIT ${j ? `${j.regions} bloques, ${j.failed} fallos${j.error ? " (" + j.error + ")" : ""}` : "–"}` +
+    (ac ? ` · latencia salida ${Math.round(1000 * (ac.outputLatency || ac.baseLatency || 0))} ms` : "");
+}
+function perfWarning(over) {
+  if (!state.fw) return;
+  const clock = Math.max(state.mhz, state.fw.minMhz || 0);
+  const lower = CLOCKS.filter((c) => c < clock && c >= (state.fw.minMhz || 0));
+  const down = lower.length ? lower[Math.max(0, lower.length - 2)] : null;   // two steps down when it can
+  const bigger = state.latency !== "playback";
+  const box = $("#perfWarn");
+  $("#perfText").textContent = over
+    ? `Este aparato no llega a emular ${state.fw.name} en tiempo real a ${clock} MHz (carga ${Math.round(perf.load * 100)}%): por eso el sonido se corta y las teclas y ruedas responden tarde.`
+    : `El sonido se corta aunque el emulador va a tiempo (carga ${Math.round(perf.load * 100)}%): el búfer de audio es pequeño para este aparato.`;
+  const bDown = $("#perfDown"), bBig = $("#perfBig");
+  bDown.hidden = !(over && down);
+  if (down) { bDown.textContent = `Bajar a ${down} MHz`; bDown.onclick = () => { box.hidden = true; setClock(down); }; }
+  bBig.hidden = !bigger;
+  bBig.onclick = () => { box.hidden = true; setLatency("playback"); };
+  box.hidden = false;
+}
+function setClock(c) {
+  state.mhz = c;
+  ls.set("fm1a.mhz", c);
+  if (state.fw) play(state.fw);
+}
+async function setLatency(l) {
+  state.latency = l;
+  ls.set("fm1a.latency", l);
+  // a new audio graph with that buffer, and the firmware booted in it
+  const f = state.fw;
+  try { await ac?.close(); } catch {}
+  ac = null; node = null;
+  if (f) play(f);
 }
 
 // ================================================================== front panel
@@ -443,8 +510,9 @@ function setupKeyboard() {
     const id = keyAt(e.clientX, e.clientY);
     if (id == null) return;
     e.preventDefault();
-    // capture on the keyboard so a finger that slides keeps reporting to it
-    try { kb.setPointerCapture(e.pointerId); } catch {}
+    // (no setPointerCapture: on a touch screen the key already holds the finger's implicit capture,
+    // its moves and its release still bubble up here, and the key under the finger is found by
+    // position. Moving the capture fired lostpointercapture, which ended the note at once.)
     fingers.set(e.pointerId, id);
     keyDown(id);
   });
@@ -464,7 +532,6 @@ function setupKeyboard() {
   };
   kb.addEventListener("pointerup", end);
   kb.addEventListener("pointercancel", end);
-  kb.addEventListener("lostpointercapture", end);
   // (no long-press menu or text selection on the panel)
   $("#stage").addEventListener("contextmenu", (e) => e.preventDefault());
 }
@@ -599,6 +666,8 @@ function stopEmulator() {
   state.fw = null;
   lcdCtx.clearRect(0, 0, 240, 240);
   ledEls.forEach((el) => el.style.setProperty("--led", 0));
+  ledShown.clear();
+  perf.reset();
   $("#load").textContent = "–";
   $("#load").classList.remove("ok", "warn");
   lock?.release?.().catch(() => {});
@@ -679,11 +748,10 @@ function wire() {
     send({ type: "midi", bytes: [0xb0 | ((channelOf(state.fw) || 1) - 1), 123, 0] });   // all notes off on the old channel
     ls.set("fm1a.ch." + state.fw.id, Number($("#chSel").value));
   };
-  $("#mhz").onchange = () => {
-    state.mhz = Number($("#mhz").value);
-    ls.set("fm1a.mhz", state.mhz);
-    if (state.fw) play(state.fw);
-  };
+  $("#mhz").onchange = () => setClock(Number($("#mhz").value));
+  $("#latSel").value = state.latency;
+  $("#latSel").onchange = () => setLatency($("#latSel").value);
+  $("#perfClose").onclick = () => ($("#perfWarn").hidden = true);
   const stepIn = $("#stepIn");
   stepIn.value = state.step;
   $("#stepOut").textContent = state.step;
@@ -707,7 +775,7 @@ function wire() {
 }
 
 // ================================================================== start
-window.fm1lab = { state, midi, send: (m) => send(m), audio: () => ac?.state, seq: () => seq };   // (for debugging from the console)
+window.fm1lab = { state, midi, send: (m) => send(m), audio: () => ac?.state, seq: () => seq, perfWarning: (o) => perfWarning(o), latency: () => ac && [state.latency, ac.baseLatency] };   // (for debugging from the console)
 buildPanel();
 wire();
 renderModes();
