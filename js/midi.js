@@ -17,7 +17,7 @@ export const KNOB_ORDER = [3, 4, 5, 6, 0, 1, 2, 7]; // KNOB1-4, SELECT, PRESETS,
 
 export class Midi {
   constructor(h) {
-    // h: { wheelClicks(i, clicks, fromHw), wheelMode(i), pot(v), padAction(action, down), forward(bytes), status(text, ok), activity(text), calibrated(i, on) }
+    // h: { wheelClicks(i, clicks, fromHw), wheelMode(i), pot(v), padAction(action, down), forward(bytes), channel() (1..16: send the keyboard on it; 0: as it comes), status(text, ok), activity(text), calibrated(i, on) }
     this.h = h;
     this.cfg = Object.assign({ roles: {}, cc: {}, pads: {} }, JSON.parse(localStorage.getItem(KEY) || "{}"));
     this.knobs = new Map();   // "name|cc" -> { last, edge, timer }
@@ -67,7 +67,7 @@ export class Midi {
     const role = this.role(name, ch);
     if (role === "off") return;
 
-    if (cmd === 0xb0) return this.cc(name, d1, d2);
+    if (cmd === 0xb0) return this.cc(name, d1, d2, ch);
 
     const isOn = cmd === 0x90 && d2 > 0, isOff = cmd === 0x80 || (cmd === 0x90 && d2 === 0);
     if (isOn || isOff || cmd === 0xc0) {
@@ -92,10 +92,10 @@ export class Midi {
       }
     }
     // notes, bend, aftertouch, program changes: to the FM-1's MIDI IN as they are
-    this.h.forward(cmd === 0xc0 || cmd === 0xd0 ? [st, d1] : [st, d1, d2]);
+    this.out(cmd === 0xc0 || cmd === 0xd0 ? [st, d1] : [st, d1, d2], role === "keys");  // (pads keep theirs: drums on 10)
   }
 
-  cc(name, cc, v) {
+  cc(name, cc, v, ch = 0) {
     const key = `${name}|${cc}`;
     if (this.learn) {
       if (this.learn.target?.type === "wheel") {
@@ -114,7 +114,7 @@ export class Midi {
       if (cc >= 70 && cc <= 77) i = KNOB_ORDER[cc - 70];
       else if (cc >= 1 && cc <= 8 && /LPD/i.test(name)) i = KNOB_ORDER[cc - 1];
     }
-    if (i == null) { this.h.forward([0xb0, cc, v]); return; }   // not a knob of ours: to the firmware
+    if (i == null) { this.out([0xb0 | ch, cc, v]); return; }   // not a knob of ours: to the firmware
     if (i === 7) { this.h.pot(Math.round(v / 127 * 1023)); return; }  // MASTER: absolute
 
     let k = this.knobs.get(key);
@@ -142,6 +142,14 @@ export class Midi {
       if (k.timer) { clearInterval(k.timer); k.timer = 0; }   // off the end: stop auto-turning
       if (k.edge && (k.edge < 0 ? v - EDGE_LO : EDGE_HI - v) >= EDGE_LEAVE) k.edge = 0;
     }
+  }
+
+  // to the firmware's MIDI IN, on the channel the firmware wants for the keyboard (SLOOP: a
+  // keyboard on channel 1-3 always plays track 1-3; on 4-16 it plays the selected track)
+  out(bytes, rechannel = true) {
+    const ch = rechannel ? this.h.channel?.() || 0 : 0;
+    if (ch >= 1 && ch <= 16) bytes[0] = (bytes[0] & 0xf0) | (ch - 1);
+    this.h.forward(bytes);
   }
 
   forget() { this.cfg = { roles: this.cfg.roles, cc: {}, pads: {} }; this.knobs.clear(); this.save(); }

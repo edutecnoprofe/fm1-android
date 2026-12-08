@@ -369,6 +369,27 @@ function setPot(v) {
 }
 function showPot() { const w = WHEELS[7]; if (w.valEl) w.valEl.textContent = `${Math.round(state.pot / 10.23)}%`; }
 
+// ---- the MIDI keyboard's channel into the firmware, per firmware. SLOOP and the firmwares built on
+// it: a keyboard on channel 1-3 always plays track 1-3, on 4-16 the selected track: 4 by default.
+const isSloop = (f) => /sloop/i.test(`${f?.id} ${f?.name} ${f?.about}`);
+function channelOf(f) {
+  if (!f) return 0;
+  const v = ls.get("fm1a.ch." + f.id, null);
+  return v == null ? (isSloop(f) ? 4 : 0) : v;
+}
+function renderChannel() {
+  const s = $("#chSel");
+  if (!s.options.length) {
+    s.add(new Option("El suyo (sin cambiar)", 0));
+    for (let c = 1; c <= 16; c++) s.add(new Option(`Canal ${c}`, c));
+  }
+  s.value = channelOf(state.fw);
+  s.disabled = !state.fw;
+  $("#chHint").textContent = isSloop(state.fw)
+    ? "SLOOP: canal 1–3 toca siempre la pista 1–3; canal 4 o más toca la pista seleccionada (ALGORITHM)."
+    : "Canal por el que llegan al firmware las notas del teclado MIDI.";
+}
+
 // ---- wheel modes, per firmware
 function modes() { return ls.get("fm1a.modes." + (state.fw?.id || "_"), null) || DEFAULT_MODES.slice(); }
 function modeOf(i) { return WHEELS[i].enc == null ? "stop" : modes()[i] || DEFAULT_MODES[i]; }
@@ -489,6 +510,7 @@ const midi = new Midi({
     ledEls.get(a.button)?.classList.toggle("down", down);
   },
   forward: (bytes) => send({ type: "midi", bytes }),
+  channel: () => channelOf(state.fw),
   status: (text, ok, title = "") => { const el = $("#midiStatus"); el.textContent = text; el.classList.toggle("ok", ok); el.title = title; renderDevs(); },
   activity: (text) => {
     $("#midiMon").textContent = text;
@@ -651,7 +673,12 @@ function wire() {
   $("#origBtn").onclick = () => { const f = byId(ORIGINAL_ID); if (f) play(f); else toast("Lista no cargada todavía"); };
   $("#fsBtn").onclick = () => (document.fullscreenElement ? document.exitFullscreen() : goFullscreen());
   $("#learnBtn").onclick = () => (state.learnPick || midi.learn ? endLearn() : startLearn());
-  $("#settingsBtn").onclick = () => { renderDevs(); renderModes(); $("#settings").showModal(); };
+  $("#settingsBtn").onclick = () => { renderDevs(); renderModes(); renderChannel(); $("#settings").showModal(); };
+  $("#chSel").onchange = () => {
+    if (!state.fw) return;
+    send({ type: "midi", bytes: [0xb0 | ((channelOf(state.fw) || 1) - 1), 123, 0] });   // all notes off on the old channel
+    ls.set("fm1a.ch." + state.fw.id, Number($("#chSel").value));
+  };
   $("#mhz").onchange = () => {
     state.mhz = Number($("#mhz").value);
     ls.set("fm1a.mhz", state.mhz);

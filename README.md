@@ -38,6 +38,9 @@ Conecta varios a la vez con un **hub USB-C alimentado** y funcionan juntos.
   KNOB1–4, SELECT, PRESETS, ALGORITHM y MASTER.
 - **🎓 Aprender**: toca una rueda o un botón en pantalla, y después mueve el knob o pulsa el pad.
 - En ⚙ se elige el papel de cada aparato: Automático / Teclas / Pads / Ignorar.
+- **Canal del teclado MIDI** (⚙, guardado para cada firmware). En **SLOOP** y sus derivados viene en
+  **canal 4**: ese firmware toca siempre la pista 1, 2 o 3 con un teclado en canal 1, 2 o 3, y la pista
+  seleccionada con canal 4 o superior. Los pads conservan su canal (batería en el 10).
 
 ### Knobs físicos y calibración
 
